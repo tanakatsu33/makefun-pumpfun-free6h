@@ -4,7 +4,7 @@ const SOL = 1_000_000_000n;
 const EXPOSURE = 850_000_000n;
 const compareMint = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 type Tick = { slot: number; buy: boolean; amount: bigint; user: string; q: bigint; t: bigint };
-type Signal = { confirmed: boolean; net: bigint[]; gross: bigint[]; projection: number; accelerating: boolean };
+type Signal = { confirmed: boolean; momentum: boolean; net: bigint[]; gross: bigint[]; projection: number; accelerating: boolean };
 type Leg = 'scout' | 'main' | 'momentum' | 'probe';
 type Trade = { leg: Leg; opened: number; peak: bigint; bought: bigint; sold: bigint };
 
@@ -13,10 +13,14 @@ export function confirmation(ticks: Tick[], slot: number, reserves: bigint): Sig
   const net = [0n, 0n, 0n], gross = [0n, 0n, 0n];
   const highs: (Tick | undefined)[] = [undefined, undefined, undefined];
   const wallets = new Map<string, bigint>();
+  let latest: Tick | undefined;
+  let latestBuySlot = -Infinity;
   for (const t of ticks) {
     const age = slot - t.slot;
     if (age < 0 || age >= 150) continue;
     const i = 2 - Math.floor(age / 50);
+    if (!latest || t.slot >= latest.slot) latest = t;
+    if (t.buy && t.slot > latestBuySlot) latestBuySlot = t.slot;
     net[i] += t.buy ? t.amount : -t.amount;
     if (t.buy) {
       gross[i] += t.amount;
@@ -30,7 +34,15 @@ export function confirmation(ticks: Tick[], slot: number, reserves: bigint): Sig
   const confirmed = net.every(n => n >= SOL) && diversified && rising && gross[2] * 10n >= gross[1] * 9n;
   const remaining = 85n * SOL - reserves;
   const projection = net[2] > 0n ? Number(remaining > 0n ? remaining : 0n) * 50 / Number(net[2]) : Infinity;
-  return { confirmed, net, gross, projection, accelerating: net[2] * 100n > net[1] * 115n };
+  // Momentum must earn its round-trip fees without relying on graduation.
+  // Keep this stricter gate separate from the scout/main confirmation.
+  const momentum = confirmed && net[2] >= 2n * SOL &&
+    net[2] * 100n >= net[1] * 125n && gross[2] * 100n >= gross[1] * 110n &&
+    net[2] * 100n >= gross[2] * 70n && slot - latestBuySlot <= 10 &&
+    !!latest && latest.t > 0n &&
+    latest.q * highs[1]!.t * 100n >= highs[1]!.q * latest.t * 102n &&
+    latest.q * highs[2]!.t * 100n >= highs[2]!.q * latest.t * 99n;
+  return { confirmed, momentum, net, gross, projection, accelerating: net[2] * 100n > net[1] * 115n };
 }
 
 export function probeAllowed(offensive: boolean, confirmed: boolean, trips: number, elapsed: number, sinceProbe: number): boolean {
@@ -119,8 +131,11 @@ export class Strategy implements Bot {
       const proceeds = value(mint, p.token_amount);
       if (t && proceeds > t.peak) t.peak = proceeds;
       const hold = s.slot - (t?.opened ?? s.slot);
-      const exit = this.halted || proceeds * 100n <= p.cost_lamports * 93n ||
-        (t && proceeds * 100n <= t.peak * (t.leg === 'momentum' ? 94n : 92n)) ||
+      const momentum = t?.leg === 'momentum';
+      const exit = this.halted || proceeds * 100n <= p.cost_lamports * (momentum ? 96n : 93n) ||
+        // Give momentum one window to follow through, then release stagnant losers.
+        (momentum && hold >= 75 && proceeds <= p.cost_lamports) ||
+        (t && proceeds * 100n <= t.peak * (momentum ? 94n : 92n)) ||
         hold >= (t?.leg === 'probe' ? 50 : t?.leg === 'momentum' ? 250 : 600);
       if (exit) {
         orders.push({ side: 'sell', mint, token_amount: p.token_amount, max_slippage_bps: 1500 });
@@ -141,6 +156,7 @@ export class Strategy implements Bot {
       } else if (r >= 20n * SOL && r < 57n * SOL && signal.projection <= 1500) {
         leg = 'scout'; size = 25_000_000n;
       } else if (r < 10n * SOL || r > 83n * SOL) continue;
+      if (leg === 'momentum' && !signal.momentum) continue;
       candidates.push({ mint, leg, size, score: signal.net[2] });
     }
     candidates.sort((a, b) => (a.leg === 'main' ? 0 : 1) - (b.leg === 'main' ? 0 : 1) || (a.score > b.score ? -1 : a.score < b.score ? 1 : compareMint(a.mint, b.mint)));

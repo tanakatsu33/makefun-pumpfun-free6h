@@ -115,6 +115,56 @@ test('18 percent equity halt is latched and blocks new buys', () => {
   s.cash = 2_000_000_000n;
   assert.deepEqual(strategy.onBatch(s, { ...batch, events: [] }), []);
 });
+test('momentum rejects marginal confirmation but preserves graduation scouts', () => {
+  const signal = confirmation(ticks(), 149, 15n * sol);
+  assert.equal(signal.confirmed, true);
+  assert.equal(signal.momentum, false);
+  const { s, batch } = fixture();
+  s.curves.get(mint)!.real_quote_reserves = 15n * sol;
+  assert.deepEqual(new Strategy().onBatch(s, batch), []);
+  const scout = fixture();
+  assert.equal((new Strategy().onBatch(scout.s, scout.batch)[0] as any).quote_lamports, 25_000_000n);
+});
+
+function strongMomentum() {
+  return ticks().map(t => t.slot >= 100 ? { ...t, slot: t.slot + 30, amount: 300_000_000n, q: 44n * sol } : t);
+}
+test('momentum requires accelerating, fresh, buy-dominated flow near the high', () => {
+  const h = strongMomentum();
+  assert.equal(confirmation(h, 149, 15n * sol).momentum, true);
+  assert.equal(confirmation(h.map(t => t.slot >= 100 ? { ...t, slot: t.slot - 20 } : t), 149, 15n * sol).momentum, false);
+  assert.equal(confirmation([...h, { ...h[35], slot: 148, buy: false, amount: 1_200_000_000n }], 149, 15n * sol).momentum, false);
+  assert.equal(confirmation([...h, { ...h[35], slot: 148, buy: false, amount: 1n, q: 42n * sol }], 149, 15n * sol).momentum, false);
+  const { s, batch } = fixture();
+  batch.events = h.map((t, i) => ({ ...batch.events[i], slot: t.slot, quote_amount: t.amount.toString(), virtual_quote_reserves: t.q.toString() } as TradeEventRecord));
+  s.curves.get(mint)!.real_quote_reserves = 15n * sol;
+  const orders = new Strategy().onBatch(s, batch);
+  assert.equal(orders.length, 1);
+  assert.equal((orders[0] as any).quote_lamports, 40_000_000n);
+});
+
+test('momentum loss and no-follow-through exits do not change graduation exits', () => {
+  const run = (leg: 'momentum' | 'scout' | 'main', hold: number, costPercent: bigint) => {
+    const { s, batch } = fixture();
+    batch.events = [];
+    const tokens = 1000n;
+    const proceeds = liquidation(s.curves.get(mint)!, tokens, 130n, s.txFeeLamports());
+    const cost = proceeds * 100n / costPercent;
+    s.positions.set(mint, { token_amount: tokens, cost_lamports: cost });
+    const strategy = new Strategy();
+    strategy.trades.set(mint, { leg, opened: s.slot - hold, peak: proceeds, bought: cost, sold: 0n });
+    return strategy.onBatch(s, batch);
+  };
+  assert.equal(run('momentum', 1, 95n)[0]?.side, 'sell');
+  assert.equal(run('scout', 1, 95n).length, 0);
+  assert.equal(run('main', 1, 95n).length, 0);
+  assert.equal(run('momentum', 74, 99n).length, 0);
+  assert.equal(run('momentum', 75, 99n)[0]?.side, 'sell');
+  assert.equal(run('momentum', 75, 101n).length, 0);
+  assert.equal(run('scout', 75, 99n).length, 0);
+  assert.equal(run('main', 75, 99n).length, 0);
+});
+
 test('liquidation is net of impact, curve fees and transaction fees', () => {
   const { s } = fixture();
   const c = s.curves.get(mint)!;
